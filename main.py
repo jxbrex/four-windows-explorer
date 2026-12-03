@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ctypes
+import errno
+import io
 import json
 import os
 import shutil
@@ -15,6 +17,8 @@ from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 from typing import Literal, Sequence
 
+
+APP_VERSION = "0.9.0"
 
 COLUMNS = {
     "kind": "类型",
@@ -56,7 +60,7 @@ def sort_entries(
 
 def list_entries(
     directory: Path, sort: str = "modified", descending: bool = True
-) -> list[Entry]:
+) -> tuple[list[Entry], int]:
     directory = Path(directory)
     if not directory.exists():
         raise FileNotFoundError(f"目录不存在：{directory}")
@@ -64,12 +68,14 @@ def list_entries(
         raise NotADirectoryError(f"这不是文件夹：{directory}")
 
     entries = []
+    skipped = 0
     with os.scandir(directory) as iterator:
         for item in iterator:
             try:
                 is_dir = item.is_dir()
                 stat = item.stat()
             except OSError:
+                skipped += 1
                 continue
             suffix = Path(item.name).suffix
             if is_dir:
@@ -88,7 +94,7 @@ def list_entries(
                     kind=kind,
                 )
             )
-    return sort_entries(entries, sort, descending)
+    return sort_entries(entries, sort, descending), skipped
 
 
 def list_drives(
@@ -122,12 +128,11 @@ def list_drives(
     return sort_entries(entries, sort, descending)
 
 
-def unique_destination(target: Path) -> Path:
+def unique_destination(target: Path, is_dir: bool) -> Path:
     target = Path(target)
     if not target.exists():
         return target
 
-    is_dir = target.is_dir()
     stem = target.name if is_dir else target.stem
     suffix = "" if is_dir else target.suffix
     number = 1
@@ -150,10 +155,116 @@ def _validate_transfer(source: Path, destination_dir: Path) -> None:
         raise ValueError(f"不能把“{source.name}”复制或移动到它自身或子文件夹中")
 
 
+class OperationCancelled(Exception):
+    def __init__(self, completed: Sequence[Path] = ()) -> None:
+        self.completed = list(completed)
+        super().__init__(f"操作已取消；此前已完成 {len(self.completed)} 项")
+
+
+class PartialTransferError(OSError):
+    def __init__(self, completed: Sequence[Path], cause: Exception) -> None:
+        self.completed = list(completed)
+        super().__init__(
+            f"{cause}；失败前已完成 {len(self.completed)} 项："
+            + "、".join(str(path) for path in self.completed)
+        )
+
+
+def _copy_file(
+    source: Path,
+    target: Path,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    source = Path(source)
+    target = Path(target)
+    created = False
+    try:
+        if cancel_event and cancel_event.is_set():
+            raise OperationCancelled()
+        with target.open("xb"):
+            pass
+        created = True
+        shutil.copy2(source, target)
+    except Exception:
+        if created:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _copy_directory(
+    source: Path,
+    target: Path,
+    cancel_event: threading.Event | None = None,
+    symlinks: bool = False,
+) -> None:
+    created = False
+    try:
+        if cancel_event and cancel_event.is_set():
+            raise OperationCancelled()
+        target.mkdir()
+        created = True
+        shutil.copytree(
+            source,
+            target,
+            copy_function=lambda src, dst: _copy_file(
+                Path(src), Path(dst), cancel_event=cancel_event
+            ),
+            dirs_exist_ok=True,
+            symlinks=symlinks,
+        )
+    except Exception:
+        if created:
+            try:
+                shutil.rmtree(target)
+            except OSError:
+                pass
+        raise
+
+
+def _move_path(
+    source: Path,
+    target: Path,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    try:
+        os.rename(source, target)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+
+    if source.is_dir() and not source.is_symlink():
+        _copy_directory(
+            source,
+            target,
+            cancel_event=cancel_event,
+            symlinks=True,
+        )
+        if cancel_event and cancel_event.is_set():
+            shutil.rmtree(target)
+            raise OperationCancelled()
+        shutil.rmtree(source)
+    elif source.is_symlink():
+        target.symlink_to(
+            os.readlink(source), target_is_directory=source.is_dir()
+        )
+        source.unlink()
+    else:
+        _copy_file(source, target, cancel_event=cancel_event)
+        if cancel_event and cancel_event.is_set():
+            target.unlink()
+            raise OperationCancelled()
+        source.unlink()
+
+
 def transfer(
     sources: Sequence[Path],
     destination_dir: Path,
     operation: Literal["copy", "cut"],
+    cancel_event: threading.Event | None = None,
 ) -> list[Path]:
     if operation not in {"copy", "cut"}:
         raise ValueError("文件操作只能是复制或剪切")
@@ -163,22 +274,34 @@ def transfer(
 
     transferred = []
     for item in sources:
-        source = Path(item)
-        if not source.exists() and not source.is_symlink():
-            raise FileNotFoundError(f"源文件不存在：{source}")
-        if operation == "cut" and source.parent.resolve() == destination_dir.resolve():
-            continue
+        if cancel_event and cancel_event.is_set():
+            raise OperationCancelled(transferred)
+        try:
+            source = Path(item)
+            if not source.exists() and not source.is_symlink():
+                raise FileNotFoundError(f"源文件不存在：{source}")
+            if operation == "cut" and source.parent.resolve() == destination_dir.resolve():
+                continue
 
-        _validate_transfer(source, destination_dir)
-        target = unique_destination(destination_dir / source.name)
-        if operation == "copy":
-            if source.is_dir():
-                shutil.copytree(source, target)
+            _validate_transfer(source, destination_dir)
+            source_is_dir = source.is_dir()
+            target = unique_destination(
+                destination_dir / source.name, is_dir=source_is_dir
+            )
+            if operation == "copy":
+                if source_is_dir:
+                    _copy_directory(source, target, cancel_event=cancel_event)
+                else:
+                    _copy_file(source, target, cancel_event=cancel_event)
             else:
-                shutil.copy2(source, target)
-        else:
-            shutil.move(str(source), str(target))
-        transferred.append(target)
+                _move_path(source, target, cancel_event=cancel_event)
+            transferred.append(target)
+        except OperationCancelled as error:
+            raise OperationCancelled(transferred) from error
+        except Exception as error:
+            if transferred:
+                raise PartialTransferError(transferred, error) from error
+            raise
     return transferred
 
 
@@ -411,6 +534,285 @@ def clear_file_clipboard(sequence: int) -> bool:
         _USER32.CloseClipboard()
 
 
+_OLE32 = ctypes.WinDLL("ole32", use_last_error=True)
+_OLE32.OleInitialize.argtypes = [ctypes.c_void_p]
+_OLE32.OleInitialize.restype = wintypes.LONG
+_OLE32.OleUninitialize.argtypes = []
+_OLE32.OleUninitialize.restype = None
+_OLE32.OleGetClipboard.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+_OLE32.OleGetClipboard.restype = wintypes.LONG
+_OLE32.ReleaseStgMedium.argtypes = [ctypes.c_void_p]
+_OLE32.ReleaseStgMedium.restype = None
+_KERNEL32.GlobalSize.argtypes = [wintypes.HANDLE]
+_KERNEL32.GlobalSize.restype = ctypes.c_size_t
+
+_TYMED_HGLOBAL = 1
+_TYMED_ISTREAM = 4
+_FILEDESCRIPTORA_SIZE = 332
+_FILEDESCRIPTORW_SIZE = 592
+_FILENAME_OFFSET = 72
+
+
+class _FORMATETC(ctypes.Structure):
+    _fields_ = [
+        ("cfFormat", wintypes.WORD),
+        ("ptd", ctypes.c_void_p),
+        ("dwAspect", wintypes.DWORD),
+        ("lindex", wintypes.LONG),
+        ("tymed", wintypes.DWORD),
+    ]
+
+
+class _STGMEDIUM(ctypes.Structure):
+    _fields_ = [
+        ("tymed", wintypes.DWORD),
+        ("handle", ctypes.c_void_p),
+        ("pUnkForRelease", ctypes.c_void_p),
+    ]
+
+
+def _check_hresult(result: int, action: str) -> None:
+    if result < 0:
+        raise OSError(f"{action}失败，HRESULT：0x{result & 0xFFFFFFFF:08X}")
+
+
+def _com_method(interface, index: int, restype, *argtypes):
+    vtable_address = ctypes.cast(
+        interface, ctypes.POINTER(ctypes.c_void_p)
+    ).contents.value
+    method_address = ctypes.cast(
+        vtable_address, ctypes.POINTER(ctypes.c_void_p)
+    )[index]
+    prototype = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    return prototype(method_address)
+
+
+def _com_release(interface) -> None:
+    _com_method(interface, 2, wintypes.ULONG)(interface)
+
+
+def _get_clipboard_medium(
+    data_object, clipboard_format: int, index: int, storage_types: int
+) -> _STGMEDIUM:
+    get_data = _com_method(
+        data_object,
+        3,
+        wintypes.LONG,
+        ctypes.POINTER(_FORMATETC),
+        ctypes.POINTER(_STGMEDIUM),
+    )
+    last_result = None
+    for storage_type in (_TYMED_HGLOBAL, _TYMED_ISTREAM):
+        if not storage_types & storage_type:
+            continue
+        format_etc = _FORMATETC(
+            cfFormat=clipboard_format,
+            ptd=None,
+            dwAspect=1,
+            lindex=index,
+            tymed=storage_type,
+        )
+        medium = _STGMEDIUM()
+        result = get_data(data_object, ctypes.byref(format_etc), ctypes.byref(medium))
+        if result >= 0:
+            return medium
+        last_result = result
+    if last_result is not None:
+        _check_hresult(last_result, "读取虚拟文件数据")
+    raise ValueError("未指定可读取的剪贴板存储类型")
+
+
+def _read_global(handle: int) -> bytes:
+    size = _KERNEL32.GlobalSize(handle)
+    pointer = _KERNEL32.GlobalLock(handle)
+    if not pointer:
+        raise OSError("无法锁定虚拟文件描述信息")
+    try:
+        return ctypes.string_at(pointer, size)
+    finally:
+        _KERNEL32.GlobalUnlock(handle)
+
+
+def _virtual_file_names(data: bytes, wide: bool) -> list[str]:
+    if len(data) < 4:
+        raise OSError("虚拟文件描述信息不完整")
+    count = struct.unpack_from("<I", data)[0]
+    descriptor_size = _FILEDESCRIPTORW_SIZE if wide else _FILEDESCRIPTORA_SIZE
+    name_size = 520 if wide else 260
+    encoding = "utf-16-le" if wide else "mbcs"
+    expected_size = 4 + count * descriptor_size
+    if len(data) < expected_size:
+        raise OSError("虚拟文件描述信息长度不正确")
+
+    names = []
+    for index in range(count):
+        offset = 4 + index * descriptor_size + _FILENAME_OFFSET
+        raw_name = data[offset : offset + name_size]
+        if wide:
+            end = next(
+                (
+                    position
+                    for position in range(0, name_size, 2)
+                    if raw_name[position : position + 2] == b"\0\0"
+                ),
+                name_size,
+            )
+        else:
+            end = raw_name.find(b"\0")
+            if end < 0:
+                end = name_size
+        name = Path(raw_name[:end].decode(encoding)).name
+        _validate_name(name)
+        names.append(name)
+    return names
+
+
+def _write_stream(
+    stream, output, cancel_event: threading.Event | None = None
+) -> None:
+    read = _com_method(
+        stream,
+        3,
+        wintypes.LONG,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    )
+    buffer = ctypes.create_string_buffer(64 * 1024)
+    while True:
+        if cancel_event and cancel_event.is_set():
+            raise OperationCancelled()
+        count = wintypes.ULONG()
+        _check_hresult(
+            read(stream, buffer, len(buffer), ctypes.byref(count)),
+            "读取虚拟文件内容",
+        )
+        if not count.value:
+            return
+        output.write(buffer.raw[: count.value])
+
+
+def _write_global(
+    handle: int, output, cancel_event: threading.Event | None = None
+) -> None:
+    size = _KERNEL32.GlobalSize(handle)
+    pointer = _KERNEL32.GlobalLock(handle)
+    if not pointer:
+        raise OSError("无法锁定虚拟文件内容")
+    try:
+        for offset in range(0, size, 64 * 1024):
+            if cancel_event and cancel_event.is_set():
+                raise OperationCancelled()
+            output.write(ctypes.string_at(pointer + offset, min(64 * 1024, size - offset)))
+    finally:
+        _KERNEL32.GlobalUnlock(handle)
+
+
+def _write_virtual_file(
+    data_object,
+    clipboard_format: int,
+    index: int,
+    output,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    medium = _get_clipboard_medium(
+        data_object, clipboard_format, index, _TYMED_HGLOBAL | _TYMED_ISTREAM
+    )
+    try:
+        if medium.tymed == _TYMED_ISTREAM:
+            _write_stream(medium.handle, output, cancel_event=cancel_event)
+        elif medium.tymed == _TYMED_HGLOBAL:
+            _write_global(medium.handle, output, cancel_event=cancel_event)
+        else:
+            raise OSError("剪贴板返回了不支持的虚拟文件存储格式")
+    finally:
+        _OLE32.ReleaseStgMedium(ctypes.byref(medium))
+
+
+def _virtual_clipboard_formats() -> tuple[int, int, bool] | None:
+    contents_format = _USER32.RegisterClipboardFormatW("FileContents")
+    if not contents_format or not _USER32.IsClipboardFormatAvailable(contents_format):
+        return None
+    for name, wide in (("FileGroupDescriptorW", True), ("FileGroupDescriptor", False)):
+        descriptor_format = _USER32.RegisterClipboardFormatW(name)
+        if descriptor_format and _USER32.IsClipboardFormatAvailable(descriptor_format):
+            return descriptor_format, contents_format, wide
+    return None
+
+
+def has_virtual_file_clipboard() -> bool:
+    return _virtual_clipboard_formats() is not None
+
+
+def save_virtual_files(
+    destination_dir: Path, cancel_event: threading.Event | None = None
+) -> list[Path]:
+    destination_dir = Path(destination_dir)
+    if not destination_dir.is_dir():
+        raise NotADirectoryError(f"目标文件夹不可用：{destination_dir}")
+    formats = _virtual_clipboard_formats()
+    if formats is None:
+        return []
+    descriptor_format, contents_format, wide = formats
+
+    _check_hresult(_OLE32.OleInitialize(None), "初始化 OLE 剪贴板")
+    data_object = ctypes.c_void_p()
+    try:
+        _check_hresult(
+            _OLE32.OleGetClipboard(ctypes.byref(data_object)),
+            "获取 OLE 剪贴板",
+        )
+        medium = _get_clipboard_medium(
+            data_object, descriptor_format, 0, _TYMED_HGLOBAL | _TYMED_ISTREAM
+        )
+        try:
+            if medium.tymed == _TYMED_HGLOBAL:
+                descriptor_data = _read_global(medium.handle)
+            elif medium.tymed == _TYMED_ISTREAM:
+                output = io.BytesIO()
+                _write_stream(medium.handle, output, cancel_event=cancel_event)
+                descriptor_data = output.getvalue()
+            else:
+                raise OSError("剪贴板返回了不支持的虚拟文件描述格式")
+            names = _virtual_file_names(descriptor_data, wide)
+        finally:
+            _OLE32.ReleaseStgMedium(ctypes.byref(medium))
+
+        saved = []
+        for index, name in enumerate(names):
+            if cancel_event and cancel_event.is_set():
+                raise OperationCancelled(saved)
+            target = unique_destination(destination_dir / name, is_dir=False)
+            created = False
+            try:
+                with target.open("xb") as output:
+                    created = True
+                    _write_virtual_file(
+                        data_object,
+                        contents_format,
+                        index,
+                        output,
+                        cancel_event=cancel_event,
+                    )
+            except Exception as error:
+                if created:
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
+                if isinstance(error, OperationCancelled):
+                    raise OperationCancelled(saved) from error
+                if saved:
+                    raise PartialTransferError(saved, error) from error
+                raise
+            saved.append(target)
+        return saved
+    finally:
+        if data_object:
+            _com_release(data_object)
+        _OLE32.OleUninitialize()
+
+
 def format_size(size: int) -> str:
     value = float(size)
     for unit in ("B", "KB", "MB", "GB"):
@@ -500,6 +902,10 @@ class FilePane(tk.Frame):
         self.history_index = 0
         self.entries: dict[str, Entry] = {}
         self.all_entries: list[Entry] = []
+        self.skipped_entries = 0
+        self.refresh_generation = 0
+        self.refresh_pending = False
+        self.refresh_queued = False
         self.filter_text = ""
         self.path_var = tk.StringVar(value=self.location_name())
         self.status_var = tk.StringVar()
@@ -539,13 +945,22 @@ class FilePane(tk.Frame):
             show="tree headings",
             selectmode="extended",
         )
-        scrollbar = ttk.Scrollbar(self.list_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
+        vertical_scrollbar = ttk.Scrollbar(
+            self.list_frame, orient=tk.VERTICAL, command=self.tree.yview
+        )
+        horizontal_scrollbar = ttk.Scrollbar(
+            self.list_frame, orient=tk.HORIZONTAL, command=self.tree.xview
+        )
+        self.tree.configure(
+            yscrollcommand=vertical_scrollbar.set,
+            xscrollcommand=horizontal_scrollbar.set,
+        )
+        vertical_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        horizontal_scrollbar.pack(side=tk.BOTTOM, fill=tk.X)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.tree.heading("#0", text="名称", command=lambda: self.sort_by("name"))
-        self.tree.column("#0", width=240, minwidth=100, anchor=tk.W, stretch=True)
+        self.tree.column("#0", width=240, minwidth=100, anchor=tk.W, stretch=False)
         widths = {"kind": 100, "size": 90, "modified": 150}
         for column, label in COLUMNS.items():
             self.tree.heading(
@@ -622,7 +1037,8 @@ class FilePane(tk.Frame):
         ]
         self._show_entries(entries, preserve=True)
         if keywords:
-            self.status_var.set(f"{len(entries)} / {len(self.all_entries)} 项")
+            warning = f"；{self.skipped_entries} 项无法读取" if self.skipped_entries else ""
+            self.status_var.set(f"{len(entries)} / {len(self.all_entries)} 项{warning}")
 
     def navigate(self, path: Path) -> bool:
         return self._navigate_to(path)
@@ -634,16 +1050,21 @@ class FilePane(tk.Frame):
         try:
             if location is None:
                 entries = list_drives(self.sort_column, self.descending)
+                skipped = 0
                 location_name = "此电脑"
             else:
                 location = Path(os.path.abspath(location))
-                entries = list_entries(location, self.sort_column, self.descending)
+                entries, skipped = list_entries(
+                    location, self.sort_column, self.descending
+                )
                 location_name = str(location)
         except OSError as error:
             self.path_var.set(self.location_name())
             messagebox.showerror("无法打开文件夹", str(error), parent=self)
             return False
 
+        self.refresh_generation += 1
+        self.skipped_entries = skipped
         self._show_entries(entries)
         self.all_entries = entries
         self.filter_text = ""
@@ -683,16 +1104,82 @@ class FilePane(tk.Frame):
             self.navigate(parent)
 
     def refresh(self) -> None:
-        try:
-            if self.current_dir is None:
-                entries = list_drives(self.sort_column, self.descending)
-            else:
-                entries = list_entries(self.current_dir, self.sort_column, self.descending)
-        except OSError as error:
-            self.status_var.set(f"刷新失败：{error}")
+        self.refresh_generation += 1
+        if self.refresh_pending:
+            self.refresh_queued = True
             return
-        self.all_entries = entries
-        self._apply_filter()
+        self.refresh_pending = True
+        generation = self.refresh_generation
+        location = self.current_dir
+        sort = self.sort_column
+        descending = self.descending
+
+        def post(callback, *args) -> None:
+            try:
+                self.app.after(0, callback, *args)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        def work() -> None:
+            try:
+                if location is None:
+                    entries = list_drives(sort, descending)
+                    skipped = 0
+                else:
+                    entries, skipped = list_entries(location, sort, descending)
+            except Exception as error:
+                post(
+                    self._refresh_failed,
+                    generation,
+                    location,
+                    sort,
+                    descending,
+                    str(error),
+                )
+            else:
+                post(
+                    self._refresh_succeeded,
+                    generation,
+                    location,
+                    sort,
+                    descending,
+                    entries,
+                    skipped,
+                )
+
+        threading.Thread(target=work, name="目录刷新", daemon=True).start()
+
+    def _refresh_succeeded(
+        self, generation, location, sort, descending, entries, skipped
+    ) -> None:
+        if (
+            generation == self.refresh_generation
+            and location == self.current_dir
+            and sort == self.sort_column
+            and descending == self.descending
+        ):
+            self.skipped_entries = skipped
+            self.all_entries = entries
+            self._apply_filter()
+        self._finish_refresh()
+
+    def _refresh_failed(
+        self, generation, location, sort, descending, error: str
+    ) -> None:
+        if (
+            generation == self.refresh_generation
+            and location == self.current_dir
+            and sort == self.sort_column
+            and descending == self.descending
+        ):
+            self.status_var.set(f"刷新失败：{error}")
+        self._finish_refresh()
+
+    def _finish_refresh(self) -> None:
+        self.refresh_pending = False
+        if self.refresh_queued:
+            self.refresh_queued = False
+            self.refresh()
 
     def _show_entries(self, entries: list[Entry], preserve: bool = False) -> None:
         selected_paths = set(self.selected_paths()) if preserve else set()
@@ -720,7 +1207,8 @@ class FilePane(tk.Frame):
             ]
             self.tree.selection_set(selection)
             self.tree.yview_moveto(top)
-        self.status_var.set(f"{len(entries)} 项")
+        warning = f"；{self.skipped_entries} 项无法读取" if self.skipped_entries else ""
+        self.status_var.set(f"{len(entries)} 项{warning}")
 
     def selected_paths(self) -> list[Path]:
         return [self.entries[item_id].path for item_id in self.tree.selection()]
@@ -765,13 +1253,14 @@ class FilePane(tk.Frame):
 class FourPaneExplorer(tk.Tk):
     def __init__(self, state_file: Path = STATE_FILE) -> None:
         super().__init__()
-        self.title("四窗格文件管理器")
+        self.title(f"四窗格文件管理器 {APP_VERSION}")
         self.geometry("1400x900")
         self.minsize(1000, 650)
         self.status_var = tk.StringVar(value="就绪")
         self.state_file = state_file
         self.operation_running = False
         self.focus_refresh_pending = False
+        self.cancel_requested = threading.Event()
         self.folder_icon = tk.PhotoImage(data=FOLDER_ICON_DATA)
         self.file_icon = tk.PhotoImage(data=FILE_ICON_DATA)
 
@@ -821,9 +1310,18 @@ class FourPaneExplorer(tk.Tk):
         self.active_pane = self.panes[state.get("active", 0)]
         self.set_active(self.active_pane)
 
-        ttk.Label(self, textvariable=self.status_var, anchor=tk.W, padding=(6, 3)).grid(
-            row=2, column=0, columnspan=3, sticky="ew"
+        status_bar = ttk.Frame(self)
+        status_bar.grid(row=2, column=0, columnspan=3, sticky="ew")
+        ttk.Label(status_bar, textvariable=self.status_var, anchor=tk.W, padding=(6, 3)).pack(
+            side=tk.LEFT, fill=tk.X, expand=True
         )
+        self.cancel_button = ttk.Button(
+            status_bar,
+            text="取消操作",
+            command=self.cancel_operation,
+            state=tk.DISABLED,
+        )
+        self.cancel_button.pack(side=tk.RIGHT, padx=4)
         self.bind_all("<F5>", lambda event: self.active_pane.refresh())
         self.bind_all("<Alt-Up>", lambda event: self.active_pane.go_up())
         self.bind_all("<Alt-Left>", lambda event: self.active_pane.go_back())
@@ -862,6 +1360,12 @@ class FourPaneExplorer(tk.Tk):
     def set_status(self, text: str) -> None:
         self.status_var.set(text)
 
+    def cancel_operation(self) -> None:
+        if self.operation_running:
+            self.cancel_requested.set()
+            self.cancel_button.configure(state=tk.DISABLED)
+            self.set_status("正在取消文件操作……")
+
     def refresh_favorites(self) -> None:
         self.favorite_tree.delete(*self.favorite_tree.get_children())
         for index, path in enumerate(self.favorites):
@@ -872,6 +1376,14 @@ class FourPaneExplorer(tk.Tk):
                 text=path.name or str(path),
                 image=self.folder_icon,
             )
+
+    def save_current_state(self) -> None:
+        save_state(
+            self.state_file,
+            [None if pane.current_dir is None else str(pane.current_dir) for pane in self.panes],
+            self.panes.index(self.active_pane),
+            self.favorites,
+        )
 
     def pin_active_folder(self) -> None:
         paths = self.active_pane.selected_paths()
@@ -884,7 +1396,12 @@ class FourPaneExplorer(tk.Tk):
             return
         self.favorites.append(path)
         self.refresh_favorites()
-        self.set_status(f"已固定：{path}")
+        try:
+            self.save_current_state()
+        except OSError as error:
+            self.show_error("常用文件夹保存失败", error)
+        else:
+            self.set_status(f"已固定：{path}")
 
     def open_favorite(self, event: tk.Event) -> None:
         item_id = self.favorite_tree.identify_row(event.y)
@@ -918,7 +1435,12 @@ class FourPaneExplorer(tk.Tk):
         if index < len(self.favorites):
             path = self.favorites.pop(index)
             self.refresh_favorites()
-            self.set_status(f"已取消固定：{path}；磁盘文件夹未删除")
+            try:
+                self.save_current_state()
+            except OSError as error:
+                self.show_error("常用文件夹保存失败", error)
+            else:
+                self.set_status(f"已取消固定：{path}；磁盘文件夹未删除")
 
     def focus_address(self, event: tk.Event | None = None) -> str:
         self.active_pane.address.focus_set()
@@ -980,8 +1502,22 @@ class FourPaneExplorer(tk.Tk):
         except OSError as error:
             self.show_error("无法读取剪贴板", error)
             return "break"
-        if content is None:
-            self.set_status("剪贴板中没有文件")
+        has_missing_sources = content is not None and any(
+            not path.exists() and not path.is_symlink() for path in content[0]
+        )
+        virtual_available = has_virtual_file_clipboard()
+        if content is None or (virtual_available and has_missing_sources):
+            if not virtual_available:
+                self.set_status("剪贴板中没有文件")
+                return "break"
+            destination = self.active_pane.current_dir
+            self.set_status("正在粘贴虚拟文件……")
+            self.run_background(
+                lambda: save_virtual_files(
+                    destination, cancel_event=self.cancel_requested
+                ),
+                self.finish_virtual_file_paste,
+            )
             return "break"
 
         sources, operation, sequence = content
@@ -989,10 +1525,22 @@ class FourPaneExplorer(tk.Tk):
         action = "复制" if operation == "copy" else "移动"
         self.set_status(f"正在{action} {len(sources)} 项……")
         self.run_background(
-            lambda: transfer(sources, destination, operation),
+            lambda: transfer(
+                sources,
+                destination,
+                operation,
+                cancel_event=self.cancel_requested,
+            ),
             lambda result: self.finish_paste(operation, sequence, result),
         )
         return "break"
+
+    def finish_virtual_file_paste(self, saved: list[Path]) -> None:
+        self.refresh_all()
+        if saved:
+            self.set_status(f"已粘贴 {len(saved)} 个虚拟文件")
+        else:
+            self.set_status("虚拟文件剪贴板中没有可保存的文件")
 
     def finish_paste(
         self,
@@ -1017,6 +1565,8 @@ class FourPaneExplorer(tk.Tk):
         if self.operation_running:
             return
         self.operation_running = True
+        self.cancel_requested.clear()
+        self.cancel_button.configure(state=tk.NORMAL)
 
         def runner() -> None:
             try:
@@ -1030,6 +1580,7 @@ class FourPaneExplorer(tk.Tk):
 
     def background_succeeded(self, result, on_success) -> None:
         self.operation_running = False
+        self.cancel_button.configure(state=tk.DISABLED)
         try:
             on_success(result)
         except Exception as error:
@@ -1037,7 +1588,11 @@ class FourPaneExplorer(tk.Tk):
 
     def background_failed(self, error: Exception) -> None:
         self.operation_running = False
+        self.cancel_button.configure(state=tk.DISABLED)
         self.refresh_all()
+        if isinstance(error, OperationCancelled):
+            self.set_status(str(error))
+            return
         self.set_status("文件操作失败")
         self.show_error("文件操作失败", error)
 
@@ -1045,6 +1600,9 @@ class FourPaneExplorer(tk.Tk):
         if self.is_text_input():
             return None
         if not self.has_real_directory():
+            return "break"
+        if self.operation_running:
+            self.set_status("请等待当前文件操作完成")
             return "break"
         paths = self.active_pane.selected_paths()
         if len(paths) != 1:
@@ -1070,6 +1628,9 @@ class FourPaneExplorer(tk.Tk):
             return None
         if not self.has_real_directory():
             return "break"
+        if self.operation_running:
+            self.set_status("请等待当前文件操作完成")
+            return "break"
         name = simpledialog.askstring(
             "新建文件夹", "输入文件夹名称：", initialvalue="新建文件夹", parent=self
         )
@@ -1088,6 +1649,9 @@ class FourPaneExplorer(tk.Tk):
         if self.is_text_input():
             return None
         if not self.has_real_directory():
+            return "break"
+        if self.operation_running:
+            self.set_status("请等待当前文件操作完成")
             return "break"
         paths = self.active_pane.selected_paths()
         if not paths:
@@ -1148,21 +1712,35 @@ class FourPaneExplorer(tk.Tk):
             label="粘贴",
             accelerator="Ctrl+V",
             command=self.paste_files,
-            state=tk.NORMAL if _USER32.IsClipboardFormatAvailable(_CF_HDROP) else tk.DISABLED,
+            state=(
+                tk.NORMAL
+                if _USER32.IsClipboardFormatAvailable(_CF_HDROP)
+                or has_virtual_file_clipboard()
+                else tk.DISABLED
+            ),
         )
         menu.add_separator()
         menu.add_command(
             label="重命名",
             accelerator="F2",
             command=self.rename_selected,
-            state=tk.NORMAL if has_selection else tk.DISABLED,
+            state=(
+                tk.NORMAL if has_selection and not self.operation_running else tk.DISABLED
+            ),
         )
-        menu.add_command(label="新建文件夹", accelerator="Ctrl+Shift+N", command=self.new_folder)
+        menu.add_command(
+            label="新建文件夹",
+            accelerator="Ctrl+Shift+N",
+            command=self.new_folder,
+            state=tk.DISABLED if self.operation_running else tk.NORMAL,
+        )
         menu.add_command(
             label="删除到回收站",
             accelerator="Delete",
             command=self.delete_selected,
-            state=tk.NORMAL if has_selection else tk.DISABLED,
+            state=(
+                tk.NORMAL if has_selection and not self.operation_running else tk.DISABLED
+            ),
         )
         menu.add_separator()
         menu.add_command(label="刷新", accelerator="F5", command=pane.refresh)
@@ -1179,14 +1757,10 @@ class FourPaneExplorer(tk.Tk):
             messagebox.showinfo("文件操作进行中", "请等待当前操作完成后再关闭。", parent=self)
             return
         try:
-            save_state(
-                self.state_file,
-                [None if pane.current_dir is None else str(pane.current_dir) for pane in self.panes],
-                self.panes.index(self.active_pane),
-                self.favorites,
-            )
+            self.save_current_state()
         except OSError as error:
             messagebox.showwarning("状态保存失败", str(error), parent=self)
+            return
         self.destroy()
 
 
